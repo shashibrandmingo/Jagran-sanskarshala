@@ -1,13 +1,75 @@
+import mongoose from "mongoose";
 import SurveySubmission from "../models/SurveySubmission.js";
 
+const MAX_SELECTED_EXPORT = 500;
+const OBJECT_ID_REGEX = /^[a-fA-F0-9]{24}$/;
+const EXPORT_BATCH_SIZE = 500;
+
+// Reuse a single Intl.DateTimeFormat instance (50-100x faster than calling toLocaleString per row on 300k+ records)
+const istDateFormatter = new Intl.DateTimeFormat("en-IN", {
+  day: "2-digit",
+  month: "short",
+  year: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+  hour12: true,
+  timeZone: "Asia/Kolkata",
+});
+
 /**
- * Helper to escape CSV fields properly
+ * Helper to format createdAt timestamp in IST consistently across endpoints
+ */
+const formatSubmittedOn = (date) => {
+  if (!date) return "-";
+  const d = date instanceof Date ? date : new Date(date);
+  if (Number.isNaN(d.getTime())) return "-";
+  return istDateFormatter.format(d);
+};
+
+/**
+ * Helper to escape CSV fields properly (single-line safe for Excel)
  */
 const escapeCsvField = (val) => {
   if (val === null || val === undefined) return '""';
-  const str = String(val).replace(/"/g, '""');
+  let str = String(val);
+  if (str.includes("\r") || str.includes("\n")) {
+    str = str.replace(/[\r\n]+/g, " ");
+  }
+  if (str.includes('"')) {
+    str = str.replace(/"/g, '""');
+  }
   return `"${str}"`;
 };
+
+/**
+ * Backpressure-safe write helper for HTTP streaming responses
+ */
+const writeChunkWithBackpressure = (res, chunk, state) =>
+  new Promise((resolve) => {
+    if (state.aborted || res.destroyed || res.writableEnded) {
+      return resolve(false);
+    }
+
+    const canContinue = res.write(chunk);
+    if (canContinue) {
+      return resolve(true);
+    }
+
+    const cleanup = (ok) => {
+      res.off("drain", onDrain);
+      res.off("close", onClose);
+      res.off("error", onError);
+      resolve(ok);
+    };
+
+    const onDrain = () => cleanup(true);
+    const onClose = () => cleanup(false);
+    const onError = () => cleanup(false);
+
+    res.once("drain", onDrain);
+    res.once("close", onClose);
+    res.once("error", onError);
+  });
 
 /**
  * @desc    Submit a new Survey Response (Student or Parent)
@@ -274,6 +336,90 @@ export const getSurveyDetails = async (req, res) => {
 };
 
 /**
+ * @desc    Fetch selected Survey submissions with full Q&A answers (indexed _id lookup, capped batch)
+ * @route   POST /api/v1/survey/export-selected
+ * @access  Protected (Admin)
+ */
+export const exportSelectedSurveys = async (req, res) => {
+  try {
+    const rawIds = req.body?.ids;
+
+    if (!Array.isArray(rawIds) || rawIds.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: "Please provide a non-empty array of survey IDs.",
+      });
+    }
+
+    const uniqueIds = Array.from(
+      new Set(
+        rawIds
+          .map((id) => (typeof id === "string" ? id.trim() : String(id || "").trim()))
+          .filter((id) => OBJECT_ID_REGEX.test(id))
+      )
+    );
+
+    if (uniqueIds.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: "No valid survey IDs provided.",
+      });
+    }
+
+    if (uniqueIds.length > MAX_SELECTED_EXPORT) {
+      return res.status(400).json({
+        success: false,
+        message: `Maximum ${MAX_SELECTED_EXPORT} surveys can be fetched per batch.`,
+      });
+    }
+
+    const objectIds = uniqueIds.map((id) => new mongoose.Types.ObjectId(id));
+
+    const submissions = await SurveySubmission.find({
+      _id: { $in: objectIds },
+    })
+      .select(
+        "_id type firstName lastName email mobile dob gender occupation studentClass state city school grade answers createdAt"
+      )
+      .sort({ createdAt: -1 })
+      .lean();
+
+    const formattedData = submissions.map((item, idx) => ({
+      id: String(item._id).substring(18, 24).toUpperCase() || String(idx + 1),
+      _id: item._id,
+      firstName: item.firstName,
+      lastName: item.lastName,
+      email: item.email,
+      mobile: item.mobile,
+      dob: item.dob,
+      gender: item.gender,
+      type: item.type,
+      occupation: item.occupation,
+      studentClass: item.studentClass,
+      state: item.state,
+      city: item.city,
+      school: item.school,
+      grade: item.grade || "A",
+      answers: item.answers && typeof item.answers === "object" ? item.answers : {},
+      createdAt: item.createdAt || null,
+      submittedOn: formatSubmittedOn(item.createdAt),
+    }));
+
+    return res.status(200).json({
+      success: true,
+      count: formattedData.length,
+      data: formattedData,
+    });
+  } catch (error) {
+    console.error("Export selected surveys error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Server error fetching selected survey responses.",
+    });
+  }
+};
+
+/**
  * @desc    Get Survey Summary Statistics (Total, Parent, Student, Today counts)
  * @route   GET /api/v1/survey/stats
  * @access  Protected (Admin)
@@ -315,13 +461,31 @@ export const getSurveyStats = async (req, res) => {
 };
 
 /**
- * @desc    Stream full survey data export as CSV (Handles 128k+ records with ~15MB RAM)
+ * @desc    Stream full survey data export as CSV (Production-ready for 328k+ records, low RAM, backpressure-safe)
  * @route   GET /api/v1/survey/export
  * @access  Protected (Admin)
  */
 export const exportSurveysCsv = async (req, res) => {
+  const state = { aborted: false };
+  let cursor = null;
+
+  const onClose = () => {
+    if (!res.writableEnded) {
+      state.aborted = true;
+      if (cursor) {
+        cursor.close().catch(() => {});
+      }
+    }
+  };
+
   try {
     const query = buildSurveyQuery(req.query);
+
+    // Disable per-request Node timeouts so slower client downloads never drop mid-stream
+    req.setTimeout(0);
+    res.setTimeout(0);
+
+    res.on("close", onClose);
 
     const timestamp = new Date().toISOString().slice(0, 10);
     res.setHeader("Content-Type", "text/csv; charset=utf-8");
@@ -329,11 +493,14 @@ export const exportSurveysCsv = async (req, res) => {
       "Content-Disposition",
       `attachment; filename="jagran_surveys_${timestamp}.csv"`
     );
+    // no-transform skips compression (avoids slow Brotli/gzip buffering on huge streams)
+    res.setHeader("Cache-Control", "no-store, no-transform");
+    // Instruct Nginx not to buffer the streamed response
+    res.setHeader("X-Accel-Buffering", "no");
 
-    // UTF-8 BOM for Microsoft Excel compatibility
-    res.write("\uFEFF");
+    res.flushHeaders();
 
-    // CSV Headers
+    // CSV Headers with UTF-8 BOM for Microsoft Excel compatibility (Hindi + English)
     const headers = [
       "ID",
       "Type",
@@ -351,52 +518,69 @@ export const exportSurveysCsv = async (req, res) => {
       "Grade",
       "Submitted On",
     ];
-    res.write(headers.join(",") + "\n");
+    const headerWritten = await writeChunkWithBackpressure(
+      res,
+      "\uFEFF" + headers.join(",") + "\n",
+      state
+    );
+    if (!headerWritten) return;
 
-    // Stream records via Mongo Cursor
-    const cursor = SurveySubmission.find(query)
-      .select("-answers")
+    // Stream records via Mongo Cursor with explicit field projection, batchSize & disk-safe sort
+    cursor = SurveySubmission.find(query)
+      .select(
+        "_id type firstName lastName email mobile gender dob state city school studentClass occupation grade createdAt"
+      )
       .sort({ createdAt: -1 })
+      .allowDiskUse(true)
       .lean()
-      .cursor();
+      .cursor({ batchSize: 1000 });
 
+    let batch = [];
     let count = 0;
+
     for await (const doc of cursor) {
+      if (state.aborted || res.destroyed) break;
+
       count++;
-      const formattedDate = doc.createdAt
-        ? new Date(doc.createdAt).toLocaleString("en-IN", {
-            day: "2-digit",
-            month: "short",
-            year: "numeric",
-            hour: "2-digit",
-            minute: "2-digit",
-            hour12: true,
-            timeZone: "Asia/Kolkata",
-          })
-        : "-";
+      const rowId = doc._id
+        ? String(doc._id).substring(18, 24).toUpperCase() || count
+        : count;
 
-      const row = [
-        escapeCsvField(String(doc._id).substring(18, 24).toUpperCase() || count),
-        escapeCsvField(doc.type || "-"),
-        escapeCsvField(doc.firstName || "-"),
-        escapeCsvField(doc.lastName || "-"),
-        escapeCsvField(doc.email || "-"),
-        escapeCsvField(doc.mobile || "-"),
-        escapeCsvField(doc.gender || "-"),
-        escapeCsvField(doc.dob || "-"),
-        escapeCsvField(doc.state || "-"),
-        escapeCsvField(doc.city || "-"),
-        escapeCsvField(doc.school || "-"),
-        escapeCsvField(doc.studentClass || "-"),
-        escapeCsvField(doc.occupation || "-"),
-        escapeCsvField(doc.grade || "A"),
-        escapeCsvField(formattedDate),
-      ];
+      batch.push(
+        [
+          escapeCsvField(rowId),
+          escapeCsvField(doc.type || "-"),
+          escapeCsvField(doc.firstName || "-"),
+          escapeCsvField(doc.lastName || "-"),
+          escapeCsvField(doc.email || "-"),
+          escapeCsvField(doc.mobile || "-"),
+          escapeCsvField(doc.gender || "-"),
+          escapeCsvField(doc.dob || "-"),
+          escapeCsvField(doc.state || "-"),
+          escapeCsvField(doc.city || "-"),
+          escapeCsvField(doc.school || "-"),
+          escapeCsvField(doc.studentClass || "-"),
+          escapeCsvField(doc.occupation || "-"),
+          escapeCsvField(doc.grade || "A"),
+          escapeCsvField(formatSubmittedOn(doc.createdAt)),
+        ].join(",")
+      );
 
-      res.write(row.join(",") + "\n");
+      if (batch.length >= EXPORT_BATCH_SIZE) {
+        const chunk = batch.join("\n") + "\n";
+        batch = [];
+        const ok = await writeChunkWithBackpressure(res, chunk, state);
+        if (!ok) break;
+      }
     }
 
-    res.end();
+    if (!state.aborted && !res.destroyed && batch.length > 0) {
+      await writeChunkWithBackpressure(res, batch.join("\n") + "\n", state);
+    }
+
+    if (!state.aborted && !res.destroyed && !res.writableEnded) {
+      res.end();
+    }
   } catch (error) {
     console.error("Export surveys CSV error:", error);
     if (!res.headersSent) {
@@ -405,7 +589,14 @@ export const exportSurveysCsv = async (req, res) => {
         message: "Failed to export surveys CSV.",
       });
     }
-    res.end();
+    if (!res.destroyed && !res.writableEnded) {
+      res.destroy(error);
+    }
+  } finally {
+    res.off("close", onClose);
+    if (cursor) {
+      await cursor.close().catch(() => {});
+    }
   }
 };
 

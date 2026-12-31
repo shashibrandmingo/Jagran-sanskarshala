@@ -336,50 +336,195 @@ export default function SurveyGradesView() {
     );
   };
 
-  // High-Speed Streaming CSV / Excel Export
+  // Safe Excel cell formatter (handles arrays, empty values, and Excel's 32,767 char limit)
+  const formatExcelValue = (val, fallback = "-") => {
+    let text;
+    if (Array.isArray(val)) {
+      const cleaned = val
+        .filter((v) => v !== null && v !== undefined && String(v).trim() !== "")
+        .map((v) => String(v).trim());
+      text = cleaned.length > 0 ? cleaned.join(", ") : fallback;
+    } else if (val === null || val === undefined || String(val).trim() === "") {
+      text = fallback;
+    } else {
+      text = String(val);
+    }
+    return text.length > 32700 ? `${text.slice(0, 32697)}...` : text;
+  };
+
+  // High-Speed Streaming CSV / Excel Export (with full user-wise Q&A for selected rows)
   const handleExport = async () => {
     const token = typeof window !== "undefined" ? localStorage.getItem("adminToken") : null;
     if (!token) return;
 
-    // If specific rows selected on current page, export selected items in Excel (.xlsx)
-    if (selectedRows.length > 0) {
-      const selectedIdSet = new Set(selectedRows.map(String));
-      const selectedData = surveys.filter((row) => selectedIdSet.has(getRowId(row)));
-      if (selectedData.length > 0) {
-        const excelRows = selectedData.map((item, idx) => ({
-          "S.No": idx + 1,
-          "Survey ID": item.id || "-",
-          "Grade": item.grade || "A",
-          "Survey Type": item.type || "-",
-          "First Name": item.firstName || "-",
-          "Last Name": item.lastName || "-",
-          "Email Address": item.email || "-",
-          "Mobile Number": item.mobile || "-",
-          "Date of Birth": item.dob || "-",
-          "Gender": item.gender || "-",
-          "Occupation": item.occupation || "-",
-          "Class": item.studentClass || "-",
-          "State": item.state || "-",
-          "City": item.city || "-",
-          "School": item.school || "-",
-          "Submitted On": item.submittedOn || "-",
-        }));
+    const backendUrl = process.env.NEXT_PUBLIC_BACKEND_URL || "http://localhost:8000";
 
-        const worksheet = XLSX.utils.json_to_sheet(excelRows);
-        const workbook = XLSX.utils.book_new();
-        XLSX.utils.book_append_sheet(workbook, worksheet, "Selected Grades");
-        XLSX.writeFile(
-          workbook,
-          `Jagran_Grades_Selected_${selectedRows.length}_${new Date().toISOString().slice(0, 10)}.xlsx`
+    // If specific rows are selected, fetch full Q&A from backend in safe indexed batches and export .xlsx
+    if (selectedRows.length > 0) {
+      const uniqueIds = Array.from(new Set(selectedRows.map(String))).filter(Boolean);
+      if (uniqueIds.length === 0) return;
+
+      const BATCH_SIZE = 200;
+      const MAX_CLIENT_EXPORT = 5000;
+      if (uniqueIds.length > MAX_CLIENT_EXPORT) {
+        alert(
+          `Please select up to ${MAX_CLIENT_EXPORT.toLocaleString()} entries at a time for Excel export with Q&A. For larger datasets, use "Export CSV".`
         );
         return;
       }
+
+      try {
+        setIsExporting(true);
+
+        const allSelectedRecords = [];
+        for (let i = 0; i < uniqueIds.length; i += BATCH_SIZE) {
+          const batchIds = uniqueIds.slice(i, i + BATCH_SIZE);
+          const res = await fetch(`${backendUrl}/api/v1/survey/export-selected`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({ ids: batchIds }),
+          });
+
+          if (res.status === 401) {
+            localStorage.removeItem("adminToken");
+            router.push("/admin-login");
+            return;
+          }
+
+          const result = await res.json().catch(() => ({}));
+          if (!res.ok || !result.success || !Array.isArray(result.data)) {
+            throw new Error(result.message || "Failed to fetch selected survey responses.");
+          }
+
+          allSelectedRecords.push(...result.data);
+        }
+
+        if (allSelectedRecords.length === 0) {
+          alert("No matching survey records found for the selected rows.");
+          return;
+        }
+
+        // Deduplicate & sort newest-first (matches dashboard table order across multiple pages/batches)
+        const recordMap = new Map();
+        for (const rec of allSelectedRecords) {
+          const key = getRowId(rec);
+          if (key) recordMap.set(key, rec);
+        }
+        const orderedData = Array.from(recordMap.values()).sort((a, b) => {
+          const timeA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+          const timeB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+          return timeB - timeA;
+        });
+
+        // Sheet 1: Horizontal user-wise sheet (all existing basic columns + Q1..Q15 question columns & answers)
+        const excelRows = orderedData.map((item, idx) => {
+          const row = {
+            "S.No": idx + 1,
+            "Survey ID": formatExcelValue(item.id),
+            "Grade": formatExcelValue(item.grade, "A"),
+            "Survey Type": formatExcelValue(item.type),
+            "First Name": formatExcelValue(item.firstName),
+            "Last Name": formatExcelValue(item.lastName),
+            "Email Address": formatExcelValue(item.email),
+            "Mobile Number": formatExcelValue(item.mobile),
+            "Date of Birth": formatExcelValue(item.dob),
+            "Gender": formatExcelValue(item.gender),
+            "Occupation": formatExcelValue(item.occupation),
+            "Class": formatExcelValue(item.studentClass),
+            "State": formatExcelValue(item.state),
+            "City": formatExcelValue(item.city),
+            "School": formatExcelValue(item.school),
+            "Submitted On": formatExcelValue(item.submittedOn),
+          };
+
+          const answersObj =
+            item.answers && typeof item.answers === "object" ? item.answers : {};
+          QUESTIONS.forEach((q, qIdx) => {
+            const colHeader = `Q${qIdx + 1}. ${q.question}`;
+            row[colHeader] = formatExcelValue(answersObj[q.id], "Not Answered");
+          });
+
+          return row;
+        });
+
+        const summarySheet = XLSX.utils.json_to_sheet(excelRows);
+        summarySheet["!cols"] = [
+          { wch: 7 },  // S.No
+          { wch: 11 }, // Survey ID
+          { wch: 8 },  // Grade
+          { wch: 12 }, // Survey Type
+          { wch: 16 }, // First Name
+          { wch: 16 }, // Last Name
+          { wch: 28 }, // Email Address
+          { wch: 15 }, // Mobile Number
+          { wch: 13 }, // Date of Birth
+          { wch: 10 }, // Gender
+          { wch: 14 }, // Occupation
+          { wch: 9 },  // Class
+          { wch: 16 }, // State
+          { wch: 16 }, // City
+          { wch: 28 }, // School
+          { wch: 22 }, // Submitted On
+          ...QUESTIONS.map(() => ({ wch: 36 })), // Q1..Q15
+        ];
+
+        // Sheet 2: Vertical user-wise Q&A breakdown (easy to read/print per user)
+        const qaRows = [];
+        orderedData.forEach((item, idx) => {
+          const fullName = `${item.firstName || ""} ${item.lastName || ""}`.trim() || "-";
+          const answersObj =
+            item.answers && typeof item.answers === "object" ? item.answers : {};
+
+          QUESTIONS.forEach((q, qIdx) => {
+            qaRows.push({
+              "S.No": idx + 1,
+              "Survey ID": formatExcelValue(item.id),
+              "Full Name": formatExcelValue(fullName),
+              "Survey Type": formatExcelValue(item.type),
+              "Grade": formatExcelValue(item.grade, "A"),
+              "Mobile Number": formatExcelValue(item.mobile),
+              "Question No": `Q${qIdx + 1}`,
+              "Question": formatExcelValue(q.question),
+              "Answer": formatExcelValue(answersObj[q.id], "Not Answered"),
+            });
+          });
+        });
+
+        const qaSheet = XLSX.utils.json_to_sheet(qaRows);
+        qaSheet["!cols"] = [
+          { wch: 7 },  // S.No
+          { wch: 11 }, // Survey ID
+          { wch: 24 }, // Full Name
+          { wch: 12 }, // Survey Type
+          { wch: 8 },  // Grade
+          { wch: 15 }, // Mobile Number
+          { wch: 12 }, // Question No
+          { wch: 68 }, // Question
+          { wch: 38 }, // Answer
+        ];
+
+        const workbook = XLSX.utils.book_new();
+        XLSX.utils.book_append_sheet(workbook, summarySheet, "Selected Grades");
+        XLSX.utils.book_append_sheet(workbook, qaSheet, "Q&A Details");
+        XLSX.writeFile(
+          workbook,
+          `Jagran_Grades_Selected_${orderedData.length}_${new Date().toISOString().slice(0, 10)}.xlsx`
+        );
+      } catch (err) {
+        console.error("Selected export error:", err);
+        alert(err?.message || "Failed to export selected entries. Please try again.");
+      } finally {
+        setIsExporting(false);
+      }
+      return;
     }
 
     // Otherwise stream full filtered CSV from backend
     try {
       setIsExporting(true);
-      const backendUrl = process.env.NEXT_PUBLIC_BACKEND_URL || "http://localhost:8000";
       const params = new URLSearchParams();
 
       if (tabFilter !== "all") params.append("tab", tabFilter);
@@ -397,9 +542,22 @@ export default function SurveyGradesView() {
         headers: { Authorization: `Bearer ${token}` },
       });
 
-      if (!res.ok) throw new Error("Export failed");
+      if (res.status === 401) {
+        localStorage.removeItem("adminToken");
+        router.push("/admin-login");
+        return;
+      }
+
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.message || `Export failed (HTTP ${res.status})`);
+      }
 
       const blob = await res.blob();
+      if (blob.size === 0) {
+        throw new Error("Export returned an empty file. Please try again.");
+      }
+
       const url = window.URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
@@ -407,10 +565,11 @@ export default function SurveyGradesView() {
       document.body.appendChild(a);
       a.click();
       a.remove();
-      window.URL.revokeObjectURL(url);
+      // Give browser time to start download before revoking object URL
+      setTimeout(() => window.URL.revokeObjectURL(url), 10000);
     } catch (err) {
       console.error("Export error:", err);
-      alert("Export failed. Please try again.");
+      alert(err?.message || "Export failed. Please try again.");
     } finally {
       setIsExporting(false);
     }
@@ -764,7 +923,7 @@ export default function SurveyGradesView() {
             }`}
             title={
               selectedRows.length > 0
-                ? `Export ${selectedRows.length} selected entries as Excel Sheet (.xlsx)`
+                ? `Export ${selectedRows.length} selected entries with Q&A as Excel Sheet (.xlsx)`
                 : "Export all filtered data as CSV"
             }
           >

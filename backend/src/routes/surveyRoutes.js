@@ -5,6 +5,7 @@ import {
   getSurveyStats,
   getSurveyDetails,
   exportSurveysCsv,
+  exportSelectedSurveys,
   getSurveyAnalytics,
 } from "../controllers/surveyController.js";
 import { protectAdmin } from "../middlewares/authMiddleware.js";
@@ -19,6 +20,7 @@ router.get("/all", protectAdmin, getAllSurveys);
 router.get("/stats", protectAdmin, getSurveyStats);
 router.get("/analytics", protectAdmin, getSurveyAnalytics);
 router.get("/detail/:id", protectAdmin, getSurveyDetails);
+router.post("/export-selected", protectAdmin, exportSelectedSurveys);
 router.get("/export", protectAdmin, exportSurveysCsv);
 
 export default router;
