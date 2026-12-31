@@ -522,11 +522,29 @@ export default function SurveyGradesView() {
       return;
     }
 
-    // Otherwise stream full filtered CSV from backend
+    // Otherwise trigger native browser streaming CSV download (with full Q1-Q15 Q&A, 0 MB JS RAM)
     try {
       setIsExporting(true);
-      const params = new URLSearchParams();
 
+      // Step 1: Mint a short-lived (60s), single-purpose export token via Bearer auth
+      const tokenRes = await fetch(`${backendUrl}/api/v1/survey/export-token`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+
+      if (tokenRes.status === 401) {
+        localStorage.removeItem("adminToken");
+        router.push("/admin-login");
+        return;
+      }
+
+      const tokenData = await tokenRes.json().catch(() => ({}));
+      if (!tokenRes.ok || !tokenData.success || !tokenData.token) {
+        throw new Error(tokenData.message || "Failed to initialize CSV export.");
+      }
+
+      // Step 2: Hand download directly to the browser's native download manager (live progress bar)
+      const params = new URLSearchParams();
       if (tabFilter !== "all") params.append("tab", tabFilter);
       if (gradeFilter !== "all") params.append("grade", gradeFilter);
       if (stateFilter !== "all") params.append("state", stateFilter);
@@ -537,41 +555,22 @@ export default function SurveyGradesView() {
       const dateParams = getDateRangeParams();
       if (dateParams.startDate) params.append("startDate", dateParams.startDate);
       if (dateParams.endDate) params.append("endDate", dateParams.endDate);
+      params.append("downloadToken", tokenData.token);
 
-      const res = await fetch(`${backendUrl}/api/v1/survey/export?${params.toString()}`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-
-      if (res.status === 401) {
-        localStorage.removeItem("adminToken");
-        router.push("/admin-login");
-        return;
-      }
-
-      if (!res.ok) {
-        const errData = await res.json().catch(() => ({}));
-        throw new Error(errData.message || `Export failed (HTTP ${res.status})`);
-      }
-
-      const blob = await res.blob();
-      if (blob.size === 0) {
-        throw new Error("Export returned an empty file. Please try again.");
-      }
-
-      const url = window.URL.createObjectURL(blob);
+      const downloadUrl = `${backendUrl}/api/v1/survey/export?${params.toString()}`;
       const a = document.createElement("a");
-      a.href = url;
+      a.href = downloadUrl;
       a.download = `Jagran_Sanskarshaala_Grades_${new Date().toISOString().slice(0, 10)}.csv`;
+      a.style.display = "none";
       document.body.appendChild(a);
       a.click();
       a.remove();
-      // Give browser time to start download before revoking object URL
-      setTimeout(() => window.URL.revokeObjectURL(url), 10000);
     } catch (err) {
       console.error("Export error:", err);
       alert(err?.message || "Export failed. Please try again.");
     } finally {
-      setIsExporting(false);
+      // Brief cooldown prevents accidental double-click spawning duplicate full exports
+      setTimeout(() => setIsExporting(false), 1500);
     }
   };
 
@@ -924,7 +923,7 @@ export default function SurveyGradesView() {
             title={
               selectedRows.length > 0
                 ? `Export ${selectedRows.length} selected entries with Q&A as Excel Sheet (.xlsx)`
-                : "Export all filtered data as CSV"
+                : "Export all filtered data with Q&A as CSV (opens in Excel)"
             }
           >
             <FaFileExport className={selectedRows.length > 0 ? "text-white text-sm" : "text-[var(--primary)] text-sm"} />

@@ -4,11 +4,12 @@ import {
   getAllSurveys,
   getSurveyStats,
   getSurveyDetails,
+  createExportToken,
   exportSurveysCsv,
   exportSelectedSurveys,
   getSurveyAnalytics,
 } from "../controllers/surveyController.js";
-import { protectAdmin } from "../middlewares/authMiddleware.js";
+import { protectAdmin, protectAdminExport } from "../middlewares/authMiddleware.js";
 
 const router = express.Router();
 
@@ -21,6 +22,7 @@ router.get("/stats", protectAdmin, getSurveyStats);
 router.get("/analytics", protectAdmin, getSurveyAnalytics);
 router.get("/detail/:id", protectAdmin, getSurveyDetails);
 router.post("/export-selected", protectAdmin, exportSelectedSurveys);
-router.get("/export", protectAdmin, exportSurveysCsv);
+router.post("/export-token", protectAdmin, createExportToken);
+router.get("/export", protectAdminExport, exportSurveysCsv);
 
 export default router;
